@@ -121,49 +121,53 @@ def test_complete_five_store_end_to_end_workflow(isolated_deployment_env):
             raise PermissionError("Unauthorized operator")
         coordinator.resume_execution(initial_result.execution_id, unauthorized_decisions)
 
-    # 3. Submit valid human approval for all draft POs with operational dock intake
-    valid_decisions = [
-        {
-            "po_id": po_id,
-            "action": "APPROVED",
-            "approved_by": "OPERATOR_DIR_01",
-            "approval_timestamp": "2024-11-15T10:00:00Z",
-            "approval_reason": "Multi-store morning replenishment approved",
-        }
-        for po_id in initial_result.draft_po_ids
-    ]
+    # 3. Submit valid human approval for all draft POs with operational dock intake across all stores
+    tasks = coordinator.get_execution_tasks(initial_result.execution_id)
+    proc_tasks = [t for t in tasks if t.stage == CoordinatorStage.PROCUREMENT_PLANNING]
 
-    target_po_id = initial_result.draft_po_ids[0]
-    expected_fo_id = f"FO-{target_po_id.replace('PO-', '')}"
-    shipment_id = f"SHP-{target_po_id.replace('PO-', '')}-1"
-    grn_id = f"GRN-{target_po_id.replace('PO-', '')}-1"
-
-    valid_grn = {
-        "grn_id": grn_id,
-        "po_id": target_po_id,
-        "fo_id": expected_fo_id,
-        "supplier_id": "SIM_SUPP_BAKERY_BACKUP",
-        "store_id": "DS_BLR_HSR_LAYOUT",
-        "shipment_id": shipment_id,
-        "receipt_at": "2024-11-15T14:30:00Z",
-        "receiver_id": "RCV_DOCK_101",
-        "inspection_lines": [
-            {
-                "sku_id": "SKU_BUNS_6PK",
-                "delivered_quantity": 24.0,
-                "accepted_quantity": 24.0,
-                "rejected_quantity": 0.0,
-                "unit_cost": 30.0,
-                "remaining_shelf_life_days": 5,
-                "total_shelf_life_days": 7,
-                "batch_references": ["BATCH-BUNS-20241115"],
+    valid_decisions = []
+    grns_by_po = {}
+    for pt in proc_tasks:
+        for po in pt.output_payload.get("purchase_orders", []):
+            poid = po["po_id"]
+            valid_decisions.append({
+                "po_id": poid,
+                "action": "APPROVED",
+                "approved_by": "OPERATOR_DIR_01",
+                "approval_timestamp": "2024-11-15T10:00:00Z",
+                "approval_reason": "Multi-store morning replenishment approved",
+            })
+            clean_po = poid.replace("PO-", "")
+            foid = f"FO-{clean_po}"
+            shpid = f"SHP-{clean_po}-1"
+            grnid = f"GRN-{clean_po}-1"
+            lines = []
+            for item in po.get("items", []):
+                lines.append({
+                    "sku_id": item["sku_id"],
+                    "delivered_quantity": float(item["final_order_qty"]),
+                    "accepted_quantity": float(item["final_order_qty"]),
+                    "rejected_quantity": 0.0,
+                    "unit_cost": float(item["unit_procurement_cost"]),
+                    "remaining_shelf_life_days": 5,
+                    "total_shelf_life_days": 7,
+                    "batch_references": [f"BATCH-{item['sku_id']}-{clean_po}"],
+                })
+            grns_by_po[poid] = {
+                "grn_id": grnid,
+                "po_id": poid,
+                "fo_id": foid,
+                "supplier_id": po["supplier_id"],
+                "store_id": po["store_id"],
+                "shipment_id": shpid,
+                "receipt_at": "2024-11-15T14:30:00Z",
+                "receiver_id": "RCV_DOCK_101",
+                "inspection_lines": lines,
             }
-        ],
-    }
 
     op_inputs = {
         "target_tracking_status": "DELIVERED",
-        "grn": valid_grn,
+        "grns": grns_by_po,
         "dock_receiver_id": "RCV_DOCK_101",
         "inventory_poster_id": "INV_POSTER_001",
     }
@@ -179,25 +183,47 @@ def test_complete_five_store_end_to_end_workflow(isolated_deployment_env):
         for ft in failed_tasks:
             print(f"\nFAILED TASK: {ft.task_id} -> {ft.error_message}")
 
-    # 4. Verify downstream stages completed
+    # 4. Verify downstream stages completed for all 18 POs
     assert resumed_result.overall_status == TaskStatus.COMPLETED
     assert resumed_result.current_stage == CoordinatorStage.COMPLETED
-    assert set(resumed_result.approved_po_ids).issubset(set(initial_result.draft_po_ids))
-    assert len(resumed_result.approved_po_ids) >= 1
-    assert len(resumed_result.transmitted_fo_ids) >= 1
-    assert len(resumed_result.grn_ids) >= 1
-    assert resumed_result.posted_inventory_entry_count >= 1
+    assert len(resumed_result.draft_po_ids) == 18
+    assert len(resumed_result.approved_po_ids) == 18
+    assert len(resumed_result.transmitted_fo_ids) == 18
+    assert len(resumed_result.grn_ids) == 18
+    assert resumed_result.posted_inventory_entry_count == 26
 
-    # 5. Verify authoritative ledger balances updated
-    found_stock = False
+    # 5. Verify authoritative ledger balances across all stores for the 9 deficit SKUs
+    expected_deficit_skus = {
+        "SKU_BANANA_DZ",
+        "SKU_BREAD_WW",
+        "SKU_BUNS_6PK",
+        "SKU_CHICKEN_500G",
+        "SKU_MILK_1L",
+        "SKU_MUTTON_500G",
+        "SKU_PANEER_200G",
+        "SKU_POTATO_1KG",
+        "SKU_TOMATO_1KG",
+    }
+    non_deficit_skus = {
+        "SKU_BREAD_WHITE",
+        "SKU_BUTTER_100G",
+        "SKU_CURD_400G",
+        "SKU_EGGS_12PK",
+        "SKU_ONION_1KG",
+        "SKU_SPINACH_500G",
+    }
+    assert expected_deficit_skus | non_deficit_skus == set(CANONICAL_SKUS)
+
+    all_stocked_skus = set()
     for store_id in CANONICAL_STORES:
         balances = inv_repo.get_store_balances(store_id=store_id)
-        if balances:
-            found_stock = True
-            for bal in balances:
-                assert bal.on_hand_stock > 0
-                assert bal.active_batch_count >= 1
-    assert found_stock, "Expected posted stock across stores"
+        assert len(balances) > 0, f"Expected stock in {store_id}"
+        for bal in balances:
+            assert bal.on_hand_stock > 0
+            assert bal.active_batch_count >= 1
+            all_stocked_skus.add(bal.sku_id)
+
+    assert all_stocked_skus == expected_deficit_skus, f"Expected exactly the 9 deficit SKUs to be stocked, got: {all_stocked_skus}"
 
     # 6. Verify audit history records
     audit_records = coordinator.repository.get_audit_records_for_execution(initial_result.execution_id)

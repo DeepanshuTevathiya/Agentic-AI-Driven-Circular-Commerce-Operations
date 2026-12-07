@@ -23,6 +23,7 @@ ARCHITECTURAL PRINCIPLES:
 """
 
 from datetime import date as dt_date, datetime as dt_datetime, timedelta, timezone
+from functools import wraps
 import json
 from pathlib import Path
 import sqlite3
@@ -57,6 +58,24 @@ from .schemas import (
 )
 
 
+def _repo_locked(func):
+    """Decorator ensuring that method execution is synchronized by the repository's RLock."""
+    @wraps(func)
+    def wrapper(self, *args, **kwargs):
+        with self._lock:
+            return func(self, *args, **kwargs)
+    return wrapper
+
+
+def _lock_all_methods(cls):
+    """Automatically wraps all callable public methods and _init_db with _repo_locked."""
+    for attr_name, attr_val in list(cls.__dict__.items()):
+        if callable(attr_val) and (not attr_name.startswith("_") or attr_name == "_init_db"):
+            setattr(cls, attr_name, _repo_locked(attr_val))
+    return cls
+
+
+@_lock_all_methods
 class OperationalInventoryRepository:
     """
     Durable SQLite repository for the operational inventory ledger and batch tracking.
@@ -79,7 +98,10 @@ class OperationalInventoryRepository:
         self.timeout = timeout
         self._fulfilment_repo = fulfilment_repo
         self._conn: Optional[sqlite3.Connection] = None
-        self._lock = threading.RLock()
+        if fulfilment_repo is not None and hasattr(fulfilment_repo, "_lock"):
+            self._lock = fulfilment_repo._lock
+        else:
+            self._lock = threading.RLock()
 
         if str(self.db_path) != ":memory:":
             self.db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -739,9 +761,14 @@ class OperationalInventoryRepository:
         row = cur.fetchone()
         return round(float(row[0]), 4) if row else 0.0
 
-    def get_store_balances(self, store_id: str) -> List[StoreSkuBalance]:
+    def get_store_balances(
+        self,
+        store_id: str,
+        as_of_date: Optional[str] = None,
+    ) -> List[StoreSkuBalance]:
         """
         Derives aggregated stock positions for all active SKUs at a store from the ledger.
+        Distinguishes total physical stock from sellable (non-expired) and expired stock.
         Excludes SKUs with zero or negative derived stock balances.
         """
         clean_store = store_id.strip() if store_id else ""
@@ -782,12 +809,23 @@ class OperationalInventoryRepository:
                 ).fetchall()
                 active_batches = len(batch_count_row)
 
+                # Get batch-level balances to determine sellable vs expired stock
+                batch_bals = self.get_batch_balances(store_id=clean_store, sku_id=sku, as_of_date=as_of_date)
+                if batch_bals:
+                    sellable_stock = sum(b.on_hand_quantity for b in batch_bals if not b.is_expired)
+                    expired_stock = sum(b.on_hand_quantity for b in batch_bals if b.is_expired)
+                else:
+                    sellable_stock = round(float(r["on_hand_stock"]), 4)
+                    expired_stock = 0.0
+
                 results.append(
                     StoreSkuBalance(
                         store_id=clean_store,
                         sku_id=sku,
-                        on_hand_stock=round(r["on_hand_stock"], 4),
-                        total_cost_inr=max(0.0, round(r["total_cost_inr"], 2)),
+                        on_hand_stock=round(float(r["on_hand_stock"]), 4),
+                        sellable_on_hand_stock=round(float(sellable_stock), 4),
+                        expired_stock=round(float(expired_stock), 4),
+                        total_cost_inr=max(0.0, round(float(r["total_cost_inr"]), 2)),
                         active_batch_count=active_batches,
                         last_movement_at=r["last_movement_at"],
                     )
@@ -890,15 +928,26 @@ class OperationalInventoryRepository:
             query += " ORDER BY b.expiry_date ASC, b.batch_id ASC"
 
             rows = conn.execute(query, params).fetchall()
-            ref_date = dt_date.fromisoformat(as_of_date) if as_of_date else dt_datetime.now(timezone.utc).date()
+            clean_as_of = as_of_date[:10] if as_of_date else None
+            ref_date = dt_date.fromisoformat(clean_as_of) if clean_as_of else dt_datetime.now(timezone.utc).date()
 
             results: List[BatchBalance] = []
             for r in rows:
                 on_hand = round(float(r["on_hand"]), 4)
-                exp_date = dt_date.fromisoformat(r["expiry_date"])
-                diff_days = (exp_date - ref_date).days
-                is_expired = diff_days <= 0
-                current_remaining = max(0, diff_days)
+                raw_exp = r["expiry_date"]
+                try:
+                    exp_date = dt_date.fromisoformat(raw_exp) if raw_exp else None
+                    if exp_date is not None:
+                        diff_days = (exp_date - ref_date).days
+                        is_expired = diff_days <= 0
+                        current_remaining = max(0, diff_days)
+                    else:
+                        is_expired = True
+                        current_remaining = 0
+                except Exception:
+                    # Explicitly treat missing, malformed, or unparseable expiry as expired/unsellable
+                    is_expired = True
+                    current_remaining = 0
 
                 results.append(
                     BatchBalance(

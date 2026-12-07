@@ -97,14 +97,21 @@ class MultiAgentCoordinator:
         """Constructs and registers the standard production and prototype adapters."""
         registry = AgentRegistry()
         registry.register(DataLoaderAdapter(config=self.config))
-        registry.register(InventoryEngineAdapter(config=self.config))
-        registry.register(ProcurementEngineAdapter(config=self.config))
-        registry.register(ApprovalWorkflowAdapter(config=self.config))
 
         fulfilment_svc = FulfilmentService(
             db_path=self.config.fulfilment_db_path,
         )
         self._owned_services.append(fulfilment_svc)
+
+        registry.register(
+            InventoryEngineAdapter(
+                config=self.config,
+                fulfilment_service=fulfilment_svc,
+                inventory_repository=fulfilment_svc.inventory_repository,
+            )
+        )
+        registry.register(ProcurementEngineAdapter(config=self.config))
+        registry.register(ApprovalWorkflowAdapter(config=self.config))
         registry.register(FulfilmentServiceAdapter(service=fulfilment_svc))
 
         tracking_svc = ShipmentTrackingService(
@@ -687,6 +694,21 @@ class MultiAgentCoordinator:
 
         # Calculate final metrics and record result
         duration_ms = (time.monotonic() - start_mono) * 1000.0
+        if overall_status == TaskStatus.COMPLETED:
+            self._log_audit(
+                execution_id=execution_id,
+                stage=current_stage,
+                action="EXECUTION_COMPLETED",
+                details={"duration_ms": duration_ms},
+            )
+        elif overall_status == TaskStatus.FAILED:
+            self._log_audit(
+                execution_id=execution_id,
+                stage=current_stage,
+                action="EXECUTION_FAILED",
+                details={"duration_ms": duration_ms},
+            )
+
         all_tasks = self.repository.get_tasks_for_execution(execution_id)
         audit_trail = self.repository.get_audit_records_for_execution(execution_id)
 
@@ -809,41 +831,65 @@ class MultiAgentCoordinator:
         # 2. Post-Approval -> Generate Fulfilment Transmission for Approved POs
         elif completed_task.stage == CoordinatorStage.HUMAN_APPROVAL_GATE:
             if output.get("action") == "APPROVED":
-                raw_po = output.get("purchase_order", {})
-                po_id = output.get("po_id") or raw_po.get("po_id")
-                if not po_id:
-                    return
+                approved_pos = output.get("approved_pos")
+                if not approved_pos:
+                    raw_po = output.get("purchase_order", {})
+                    approved_pos = [raw_po] if raw_po else []
 
-                trans_task_id = make_task_id(execution_id, CoordinatorStage.FULFILMENT_TRANSMISSION, po_id)
-                if not dag.has_task(trans_task_id):
-                    trans_input = {
-                        "purchase_order": raw_po,
-                        "fo_id": f"FO-{po_id.replace('PO-', '')}",
-                        "actor_id": "COORDINATOR_TRANSMISSION",
-                    }
-                    if "override_scenario" in op_inputs:
-                        trans_input["override_scenario"] = op_inputs["override_scenario"]
-                    if "asn" in op_inputs:
-                        raw_asn = op_inputs["asn"]
-                        asn_po = raw_asn.get("po_id") if isinstance(raw_asn, dict) else getattr(raw_asn, "po_id", None)
-                        if not asn_po or asn_po == po_id:
-                            trans_input["asn"] = raw_asn
-                    elif "grn" in op_inputs:
-                        raw_grn = op_inputs["grn"]
-                        grn_po = raw_grn.get("po_id") if isinstance(raw_grn, dict) else getattr(raw_grn, "po_id", None)
-                        if not grn_po or grn_po == po_id:
+                for raw_po in approved_pos:
+                    po_id = raw_po.get("po_id") if isinstance(raw_po, dict) else getattr(raw_po, "po_id", None)
+                    if not po_id:
+                        continue
+
+                    trans_task_id = make_task_id(execution_id, CoordinatorStage.FULFILMENT_TRANSMISSION, po_id)
+                    if not dag.has_task(trans_task_id):
+                        trans_input = {
+                            "purchase_order": raw_po if isinstance(raw_po, dict) else raw_po.model_dump(),
+                            "fo_id": f"FO-{po_id.replace('PO-', '')}",
+                            "actor_id": "COORDINATOR_TRANSMISSION",
+                        }
+                        if "override_scenario" in op_inputs:
+                            trans_input["override_scenario"] = op_inputs["override_scenario"]
+
+                        # Lookup ASN or GRN for this specific PO
+                        if "asns" in op_inputs and isinstance(op_inputs["asns"], dict) and po_id in op_inputs["asns"]:
+                            trans_input["asn"] = op_inputs["asns"][po_id]
+                        elif "asn" in op_inputs:
+                            raw_asn = op_inputs["asn"]
+                            asn_po = raw_asn.get("po_id") if isinstance(raw_asn, dict) else getattr(raw_asn, "po_id", None)
+                            if not asn_po or asn_po == po_id:
+                                trans_input["asn"] = raw_asn
+                        elif "grns" in op_inputs and isinstance(op_inputs["grns"], dict) and (po_id in op_inputs["grns"] or trans_input["fo_id"] in op_inputs["grns"]):
+                            raw_grn = op_inputs["grns"].get(po_id) or op_inputs["grns"].get(trans_input["fo_id"])
                             shp_id = raw_grn.get("shipment_id") if isinstance(raw_grn, dict) else getattr(raw_grn, "shipment_id", None)
                             if shp_id:
                                 supp_id = raw_po.get("supplier_id") if isinstance(raw_po, dict) else getattr(raw_po, "supplier_id", "SUPPLIER")
                                 c_date = raw_po.get("created_date") if isinstance(raw_po, dict) else getattr(raw_po, "created_date", "2024-11-15")
                                 lines_raw = raw_grn.get("inspection_lines", []) if isinstance(raw_grn, dict) else getattr(raw_grn, "inspection_lines", [])
+
+                                app_ts = raw_po.get("approval_timestamp") if isinstance(raw_po, dict) else getattr(raw_po, "approval_timestamp", None)
+                                if app_ts and "T" in str(app_ts):
+                                    try:
+                                        from datetime import datetime as _dt, timedelta as _td
+                                        parsed = _dt.fromisoformat(str(app_ts).replace("Z", "+00:00"))
+                                        disp_dt = parsed + _td(minutes=30)
+                                        arr_dt = parsed + _td(hours=2)
+                                        disp_str = disp_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+                                        arr_str = arr_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+                                    except Exception:
+                                        disp_str = f"{c_date}T13:00:00Z"
+                                        arr_str = f"{c_date}T15:00:00Z"
+                                else:
+                                    disp_str = f"{c_date}T13:00:00Z"
+                                    arr_str = f"{c_date}T15:00:00Z"
+
                                 trans_input["asn"] = {
                                     "shipment_id": shp_id,
                                     "fo_id": trans_input["fo_id"],
                                     "po_id": po_id,
                                     "supplier_id": supp_id,
-                                    "dispatch_at": f"{c_date}T11:00:00Z",
-                                    "expected_arrival_at": f"{c_date}T14:00:00Z",
+                                    "dispatch_at": disp_str,
+                                    "expected_arrival_at": arr_str,
                                     "lines": [
                                         {
                                             "sku_id": line.get("sku_id") if isinstance(line, dict) else getattr(line, "sku_id"),
@@ -853,27 +899,69 @@ class MultiAgentCoordinator:
                                     ],
                                     "carrier": "BLR_COLD_EXPRESS",
                                 }
+                        elif "grn" in op_inputs:
+                            raw_grn = op_inputs["grn"]
+                            grn_po = raw_grn.get("po_id") if isinstance(raw_grn, dict) else getattr(raw_grn, "po_id", None)
+                            if not grn_po or grn_po == po_id:
+                                shp_id = raw_grn.get("shipment_id") if isinstance(raw_grn, dict) else getattr(raw_grn, "shipment_id", None)
+                                if shp_id:
+                                    supp_id = raw_po.get("supplier_id") if isinstance(raw_po, dict) else getattr(raw_po, "supplier_id", "SUPPLIER")
+                                    c_date = raw_po.get("created_date") if isinstance(raw_po, dict) else getattr(raw_po, "created_date", "2024-11-15")
+                                    lines_raw = raw_grn.get("inspection_lines", []) if isinstance(raw_grn, dict) else getattr(raw_grn, "inspection_lines", [])
 
-                    trans_task = TaskContext(
-                        task_id=trans_task_id,
-                        execution_id=execution_id,
-                        stage=CoordinatorStage.FULFILMENT_TRANSMISSION,
-                        node_key=po_id,
-                        status=TaskStatus.PENDING,
-                        dependencies=(completed_task.task_id,),
-                        parent_task_ids=(completed_task.task_id,),
-                        idempotency_key=make_idempotency_key(execution_id, CoordinatorStage.FULFILMENT_TRANSMISSION, po_id),
-                        input_payload=trans_input,
-                    )
-                    dag.add_task(trans_task)
-                    self.repository.save_task(trans_task)
+                                    app_ts = raw_po.get("approval_timestamp") if isinstance(raw_po, dict) else getattr(raw_po, "approval_timestamp", None)
+                                    if app_ts and "T" in str(app_ts):
+                                        try:
+                                            from datetime import datetime as _dt, timedelta as _td
+                                            parsed = _dt.fromisoformat(str(app_ts).replace("Z", "+00:00"))
+                                            disp_dt = parsed + _td(minutes=30)
+                                            arr_dt = parsed + _td(hours=2)
+                                            disp_str = disp_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+                                            arr_str = arr_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+                                        except Exception:
+                                            disp_str = f"{c_date}T13:00:00Z"
+                                            arr_str = f"{c_date}T15:00:00Z"
+                                    else:
+                                        disp_str = f"{c_date}T13:00:00Z"
+                                        arr_str = f"{c_date}T15:00:00Z"
 
-                    # Update completed task's child list
-                    updated_completed = completed_task.model_copy(
-                        update={"child_task_ids": completed_task.child_task_ids + (trans_task_id,)}
-                    )
-                    dag._tasks[completed_task.task_id] = updated_completed
-                    self.repository.save_task(updated_completed)
+                                    trans_input["asn"] = {
+                                        "shipment_id": shp_id,
+                                        "fo_id": trans_input["fo_id"],
+                                        "po_id": po_id,
+                                        "supplier_id": supp_id,
+                                        "dispatch_at": disp_str,
+                                        "expected_arrival_at": arr_str,
+                                        "lines": [
+                                            {
+                                                "sku_id": line.get("sku_id") if isinstance(line, dict) else getattr(line, "sku_id"),
+                                                "shipped_quantity": float(line.get("shipped_quantity", line.get("ordered_quantity", 1.0)) if isinstance(line, dict) else getattr(line, "shipped_quantity", getattr(line, "ordered_quantity", 1.0))),
+                                            }
+                                            for line in lines_raw
+                                        ],
+                                        "carrier": "BLR_COLD_EXPRESS",
+                                    }
+
+                        trans_task = TaskContext(
+                            task_id=trans_task_id,
+                            execution_id=execution_id,
+                            stage=CoordinatorStage.FULFILMENT_TRANSMISSION,
+                            node_key=po_id,
+                            status=TaskStatus.PENDING,
+                            dependencies=(completed_task.task_id,),
+                            parent_task_ids=(completed_task.task_id,),
+                            idempotency_key=make_idempotency_key(execution_id, CoordinatorStage.FULFILMENT_TRANSMISSION, po_id),
+                            input_payload=trans_input,
+                        )
+                        dag.add_task(trans_task)
+                        self.repository.save_task(trans_task)
+
+                        # Update completed task's child list
+                        updated_completed = completed_task.model_copy(
+                            update={"child_task_ids": completed_task.child_task_ids + (trans_task_id,)}
+                        )
+                        dag._tasks[completed_task.task_id] = updated_completed
+                        self.repository.save_task(updated_completed)
 
         # 3. Post-Transmission -> Generate Shipment Tracking
         elif completed_task.stage == CoordinatorStage.FULFILMENT_TRANSMISSION:
@@ -909,8 +997,28 @@ class MultiAgentCoordinator:
         # 4. Post-Shipment Tracking -> Generate Dock Intake if GRN provided
         elif completed_task.stage == CoordinatorStage.SHIPMENT_TRACKING:
             shipment_id = completed_task.node_key
-            grn_payload = op_inputs.get("grns", {}).get(shipment_id) or op_inputs.get("grn")
             fo_id = completed_task.input_payload.get("fo_id")
+            grns_map = op_inputs.get("grns", {})
+            grn_payload = None
+            if isinstance(grns_map, dict):
+                grn_payload = grns_map.get(shipment_id) or grns_map.get(fo_id)
+                if not grn_payload:
+                    for k, v in grns_map.items():
+                        if isinstance(v, dict) and (v.get("shipment_id") == shipment_id or v.get("fo_id") == fo_id):
+                            grn_payload = v
+                            break
+            elif isinstance(grns_map, list):
+                for g in grns_map:
+                    if isinstance(g, dict) and (g.get("shipment_id") == shipment_id or g.get("fo_id") == fo_id):
+                        grn_payload = g
+                        break
+            if not grn_payload:
+                raw_grn = op_inputs.get("grn")
+                if raw_grn:
+                    g_fo = raw_grn.get("fo_id")
+                    g_shp = raw_grn.get("shipment_id")
+                    if (not g_fo or g_fo == fo_id) and (not g_shp or g_shp == shipment_id):
+                        grn_payload = raw_grn
 
             if grn_payload and fo_id:
                 grn_id = grn_payload.get("grn_id") if isinstance(grn_payload, dict) else getattr(grn_payload, "grn_id", "GRN-DEFAULT")
@@ -1021,8 +1129,14 @@ class MultiAgentCoordinator:
                 store_match = bool(target_store_id and app_task.node_key == target_store_id)
 
                 if po_match or store_match:
-                    updated_input = dict(payload)
+                    current_task = dag.get_task(app_task.task_id)
+                    updated_input = dict(current_task.input_payload)
                     action = decision.get("action", "APPROVED")
+
+                    po_decisions = dict(updated_input.get("human_decisions_by_po", {}))
+                    if target_po_id:
+                        po_decisions[target_po_id] = decision
+                    updated_input["human_decisions_by_po"] = po_decisions
 
                     if action == "APPROVED":
                         updated_input.update({
@@ -1038,7 +1152,7 @@ class MultiAgentCoordinator:
                         })
 
                     # Transition task back to PENDING
-                    updated_task = app_task.model_copy(
+                    updated_task = current_task.model_copy(
                         update={
                             "input_payload": updated_input,
                             "status": TaskStatus.PENDING,
@@ -1105,6 +1219,9 @@ class MultiAgentCoordinator:
         for t in tasks:
             if t.stage == CoordinatorStage.HUMAN_APPROVAL_GATE and t.output_payload:
                 if t.output_payload.get("action") == "APPROVED":
+                    for poid in t.output_payload.get("approved_po_ids", []):
+                        if poid and poid not in approved_po_ids:
+                            approved_po_ids.append(poid)
                     poid = t.output_payload.get("po_id")
                     if poid and poid not in approved_po_ids:
                         approved_po_ids.append(poid)

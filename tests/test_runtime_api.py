@@ -91,8 +91,9 @@ def test_readiness_endpoint(runtime_env):
 
 
 def test_start_execution_dry_run(runtime_env):
-    """Verifies POST /api/v1/executions executes a dry run DAG to completion."""
+    """Verifies POST /api/v1/executions executes a dry run DAG to completion with auth."""
     client = runtime_env["client"]
+    cfg = runtime_env["cfg"]
     req_id = f"REQ-API-DRY-{uuid.uuid4().hex[:8]}"
     payload = {
         "request": {
@@ -104,7 +105,14 @@ def test_start_execution_dry_run(runtime_env):
             "correlation_id": f"CORR-{req_id}",
         }
     }
-    resp = client.post("/api/v1/executions", json=payload)
+
+    # 1. Unauthenticated start -> 403 Forbidden
+    unauth_resp = client.post("/api/v1/executions", json=payload)
+    assert unauth_resp.status_code == 403
+    assert "Invalid or missing operator security key" in unauth_resp.json()["detail"]
+
+    # 2. Authenticated start -> 200 OK
+    resp = client.post("/api/v1/executions", json=payload, headers={"X-API-Key": cfg.operator_api_key})
     assert resp.status_code == 200
     data = resp.json()
     assert data["request_id"] == req_id
@@ -116,6 +124,7 @@ def test_start_execution_dry_run(runtime_env):
 def test_get_execution_and_tasks(runtime_env):
     """Verifies retrieval of execution state and task breakdown."""
     client = runtime_env["client"]
+    cfg = runtime_env["cfg"]
     req_id = f"REQ-API-STATUS-{uuid.uuid4().hex[:8]}"
     payload = {
         "request": {
@@ -127,7 +136,7 @@ def test_get_execution_and_tasks(runtime_env):
             "correlation_id": f"CORR-{req_id}",
         }
     }
-    post_resp = client.post("/api/v1/executions", json=payload)
+    post_resp = client.post("/api/v1/executions", json=payload, headers={"X-API-Key": cfg.operator_api_key})
     assert post_resp.status_code == 200
     exec_id = post_resp.json()["execution_id"]
 
@@ -167,7 +176,7 @@ def test_human_approval_resume_flow_and_security(runtime_env):
             "correlation_id": f"CORR-{req_id}",
         }
     }
-    start_resp = client.post("/api/v1/executions", json=payload)
+    start_resp = client.post("/api/v1/executions", json=payload, headers={"X-API-Key": runtime_env["cfg"].operator_api_key})
     assert start_resp.status_code == 200
     exec_data = start_resp.json()
     exec_id = exec_data["execution_id"]
@@ -284,6 +293,7 @@ def test_human_approval_resume_flow_and_security(runtime_env):
 def test_execution_cancellation(runtime_env):
     """Verifies cancelling a suspended execution transitions non-terminal tasks to CANCELLED."""
     client = runtime_env["client"]
+    cfg = runtime_env["cfg"]
     req_id = f"REQ-API-CANCEL-{uuid.uuid4().hex[:8]}"
     payload = {
         "request": {
@@ -295,13 +305,22 @@ def test_execution_cancellation(runtime_env):
             "correlation_id": f"CORR-{req_id}",
         }
     }
-    start_resp = client.post("/api/v1/executions", json=payload)
+    start_resp = client.post("/api/v1/executions", json=payload, headers={"X-API-Key": cfg.operator_api_key})
     assert start_resp.status_code == 200
     exec_id = start_resp.json()["execution_id"]
 
+    # 1. Unauthenticated cancel -> 403 Forbidden
+    unauth_cancel = client.post(
+        f"/api/v1/executions/{exec_id}/cancel",
+        json={"reason": "Testing unauthenticated cancel"},
+    )
+    assert unauth_cancel.status_code == 403
+
+    # 2. Authenticated cancel -> 200 OK
     cancel_resp = client.post(
         f"/api/v1/executions/{exec_id}/cancel",
         json={"reason": "Operator cancelled due to weather disruption"},
+        headers={"X-API-Key": cfg.operator_api_key},
     )
     assert cancel_resp.status_code == 200
     data = cancel_resp.json()
@@ -312,10 +331,20 @@ def test_execution_cancellation(runtime_env):
 def test_execution_retry_and_missing(runtime_env):
     """Verifies retry endpoint for executions and 404 for non-existent ones."""
     client = runtime_env["client"]
-    # 404 for missing execution
+    cfg = runtime_env["cfg"]
+
+    # 1. Unauthenticated retry -> 403 Forbidden
+    unauth_retry = client.post(
+        "/api/v1/executions/EXEC-NOT-FOUND/retry",
+        json={"max_retries": 2},
+    )
+    assert unauth_retry.status_code == 403
+
+    # 404 for missing execution (with auth)
     resp_missing = client.post(
         "/api/v1/executions/EXEC-NOT-FOUND/retry",
         json={"max_retries": 2},
+        headers={"X-API-Key": cfg.operator_api_key},
     )
     assert resp_missing.status_code == 404
 
@@ -331,22 +360,28 @@ def test_execution_retry_and_missing(runtime_env):
             "correlation_id": f"CORR-{req_id}",
         }
     }
-    start_resp = client.post("/api/v1/executions", json=payload)
+    start_resp = client.post("/api/v1/executions", json=payload, headers={"X-API-Key": cfg.operator_api_key})
     exec_id = start_resp.json()["execution_id"]
 
     resp_retry = client.post(
         f"/api/v1/executions/{exec_id}/retry",
         json={"max_retries": 3},
+        headers={"X-API-Key": cfg.operator_api_key},
     )
     assert resp_retry.status_code == 200
 
 
 def test_inventory_balances_endpoint(runtime_env):
-    """Verifies GET /api/v1/inventory/balances queries store and batch balances."""
+    """Verifies GET /api/v1/inventory/balances queries store and batch balances with auth."""
     client = runtime_env["client"]
+    cfg = runtime_env["cfg"]
 
-    # Valid store query
-    resp = client.get("/api/v1/inventory/balances?store_id=DS_BLR_HSR_LAYOUT")
+    # 1. Unauthenticated inventory query -> 403 Forbidden
+    unauth_resp = client.get("/api/v1/inventory/balances?store_id=DS_BLR_HSR_LAYOUT")
+    assert unauth_resp.status_code == 403
+
+    # 2. Valid store query (with auth)
+    resp = client.get("/api/v1/inventory/balances?store_id=DS_BLR_HSR_LAYOUT", headers={"X-API-Key": cfg.operator_api_key})
     assert resp.status_code == 200
     data = resp.json()
     assert data["store_id"] == "DS_BLR_HSR_LAYOUT"
@@ -354,23 +389,33 @@ def test_inventory_balances_endpoint(runtime_env):
     assert "batch_balances" in data
 
     # Valid store and SKU query
-    resp_sku = client.get("/api/v1/inventory/balances?store_id=DS_BLR_HSR_LAYOUT&sku_id=SKU_MILK_1L")
+    resp_sku = client.get(
+        "/api/v1/inventory/balances?store_id=DS_BLR_HSR_LAYOUT&sku_id=SKU_MILK_1L",
+        headers={"X-API-Key": cfg.operator_api_key},
+    )
     assert resp_sku.status_code == 200
     data_sku = resp_sku.json()
     assert data_sku["sku_id"] == "SKU_MILK_1L"
 
     # Invalid store query -> 400 Bad Request
-    resp_invalid_store = client.get("/api/v1/inventory/balances?store_id=INVALID_STORE_ID")
+    resp_invalid_store = client.get(
+        "/api/v1/inventory/balances?store_id=INVALID_STORE_ID",
+        headers={"X-API-Key": cfg.operator_api_key},
+    )
     assert resp_invalid_store.status_code == 400
 
     # Invalid SKU query -> 400 Bad Request
-    resp_invalid_sku = client.get("/api/v1/inventory/balances?store_id=DS_BLR_HSR_LAYOUT&sku_id=INVALID_SKU")
+    resp_invalid_sku = client.get(
+        "/api/v1/inventory/balances?store_id=DS_BLR_HSR_LAYOUT&sku_id=INVALID_SKU",
+        headers={"X-API-Key": cfg.operator_api_key},
+    )
     assert resp_invalid_sku.status_code == 400
 
 
 def test_idempotency_conflict_endpoint(runtime_env):
     """Verifies that posting a conflicting request with same request_id returns 409 Conflict."""
     client = runtime_env["client"]
+    cfg = runtime_env["cfg"]
     req_id = f"REQ-API-IDEMP-{uuid.uuid4().hex[:8]}"
     payload1 = {
         "request": {
@@ -382,11 +427,11 @@ def test_idempotency_conflict_endpoint(runtime_env):
             "correlation_id": f"CORR-{req_id}",
         }
     }
-    resp1 = client.post("/api/v1/executions", json=payload1)
+    resp1 = client.post("/api/v1/executions", json=payload1, headers={"X-API-Key": cfg.operator_api_key})
     assert resp1.status_code == 200
 
     # Same request payload should be idempotent (200 OK)
-    resp_idempotent = client.post("/api/v1/executions", json=payload1)
+    resp_idempotent = client.post("/api/v1/executions", json=payload1, headers={"X-API-Key": cfg.operator_api_key})
     assert resp_idempotent.status_code == 200
 
     # Altered payload with same request_id causes conflict (409 Conflict)
@@ -400,7 +445,7 @@ def test_idempotency_conflict_endpoint(runtime_env):
             "correlation_id": f"CORR-{req_id}",
         }
     }
-    resp_conflict = client.post("/api/v1/executions", json=payload2)
+    resp_conflict = client.post("/api/v1/executions", json=payload2, headers={"X-API-Key": cfg.operator_api_key})
     assert resp_conflict.status_code == 409
     assert "Idempotency conflict" in resp_conflict.json()["detail"]
 

@@ -260,7 +260,9 @@ class StoreSkuBalance(BaseModel):
 
     store_id: str
     sku_id: str
-    on_hand_stock: float = Field(..., ge=0.0, description="Authoritative on-hand quantity derived from ledger entries")
+    on_hand_stock: float = Field(..., ge=0.0, description="Authoritative total physical on-hand quantity derived from ledger entries")
+    sellable_on_hand_stock: Optional[float] = Field(default=None, ge=0.0, description="Sellable on-hand stock excluding expired or held batches")
+    expired_stock: Optional[float] = Field(default=None, ge=0.0, description="Expired on-hand stock as of the evaluation date")
     total_cost_inr: float = Field(default=0.0, ge=0.0, description="Total valuation in INR of current on-hand stock")
     active_batch_count: int = Field(default=0, ge=0, description="Number of distinct active batches with positive stock")
     last_movement_at: Optional[str] = Field(default=None, description="Timestamp of most recent ledger movement")
@@ -285,6 +287,22 @@ class BatchBalance(BaseModel):
     fo_id: Optional[str] = None
     grn_id: Optional[str] = None
     fulfilment_batch_id: Optional[str] = None
+
+    def to_inventory_batch(self, as_of_date: Optional[str] = None) -> InventoryBatch:
+        """
+        Converts to core InventoryBatch representation used by Inventory Engine.
+        Calculates remaining shelf-life days as of as_of_date (or intake date).
+        """
+        clean_as_of = as_of_date[:10] if as_of_date else None
+        ref_date = dt_date.fromisoformat(clean_as_of) if clean_as_of else dt_date.fromisoformat(self.receipt_date)
+        exp_date = dt_date.fromisoformat(self.expiry_date)
+        remaining_days = max(0, (exp_date - ref_date).days)
+        return InventoryBatch(
+            batch_id=self.batch_id,
+            units=self.on_hand_quantity,
+            remaining_shelf_life_days=remaining_days,
+            creation_date=self.receipt_date,
+        )
 
 
 class GrnLinePostingReconciliation(BaseModel):

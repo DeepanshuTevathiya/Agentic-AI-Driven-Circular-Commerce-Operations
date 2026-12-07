@@ -1715,6 +1715,7 @@ class FulfilmentRepository:
         self,
         store_id: Optional[str] = None,
         sku_id: Optional[str] = None,
+        as_of_date: Optional[str] = None,
     ) -> float:
         """
         Derives confirmed outstanding inbound pipeline units directly from persisted
@@ -1727,6 +1728,8 @@ class FulfilmentRepository:
         - For each line: outstanding_confirmed_qty = max(0.0, supplier_accepted_quantity - delivered_quantity).
         - Unconfirmed, declined, rejected, and already received quantities are strictly excluded.
         - Does NOT maintain a separate mutable counter.
+        - When as_of_date is provided, strictly excludes orders created after as_of_date
+          (preventing future-dated or subsequent test runs from polluting historical backtests).
         """
         conn = self._get_connection()
         status_placeholders = ", ".join("?" for _ in ACTIVE_PIPELINE_STATUSES)
@@ -1750,6 +1753,11 @@ class FulfilmentRepository:
         if sku_id:
             query += " AND fol.sku_id = ?"
             params.append(sku_id.strip())
+        if as_of_date:
+            clean_date = as_of_date.strip()
+            as_of_iso = f"{clean_date}T23:59:59Z" if "T" not in clean_date else clean_date
+            query += " AND fo.created_at <= ?"
+            params.append(as_of_iso)
 
         cur = conn.execute(query, params)
         row = cur.fetchone()
@@ -1758,6 +1766,7 @@ class FulfilmentRepository:
     def get_sku_pipeline_quantities(
         self,
         store_id: Optional[str] = None,
+        as_of_date: Optional[str] = None,
     ) -> Dict[str, float]:
         """
         Returns a mapping of sku_id -> confirmed outstanding pipeline quantity.
@@ -1781,6 +1790,11 @@ class FulfilmentRepository:
         if store_id:
             query += " AND fo.store_id = ?"
             params.append(store_id.strip())
+        if as_of_date:
+            clean_date = as_of_date.strip()
+            as_of_iso = f"{clean_date}T23:59:59Z" if "T" not in clean_date else clean_date
+            query += " AND fo.created_at <= ?"
+            params.append(as_of_iso)
 
         query += " GROUP BY fol.sku_id"
 

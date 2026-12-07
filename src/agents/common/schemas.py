@@ -430,6 +430,16 @@ class InventoryRiskAssessment(BaseModel):
         ),
     )
     expiry_risk_reasons: List[str] = Field(default_factory=list, description="Detailed explanatory reasons for expiry risks")
+    expired_units: Optional[float] = Field(
+        default=None,
+        ge=0.0,
+        description="Total units in active batches that have already expired as of operating date",
+    )
+    sellable_on_hand_units: Optional[float] = Field(
+        default=None,
+        ge=0.0,
+        description="Total sellable physical units in non-expired, released batches",
+    )
 
     assumed_zero_pipeline: bool = Field(..., description="Propagated flag indicating whether on_order/reserved were defaulted to 0.0")
 

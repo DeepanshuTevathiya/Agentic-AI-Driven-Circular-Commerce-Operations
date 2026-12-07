@@ -594,6 +594,12 @@ def assess_inventory_risk(
         require_full_coverage=require_full_coverage,
     )
 
+    expired_units_count: Optional[float] = None
+    sellable_units_count: Optional[float] = None
+    if batches is not None:
+        expired_units_count = float(sum(b.units for b in batches if b.remaining_shelf_life_days <= 0))
+        sellable_units_count = float(sum(b.units for b in batches if b.remaining_shelf_life_days > 0))
+
     return InventoryRiskAssessment(
         store_id=calc_result.store_id,
         sku_id=calc_result.sku_id,
@@ -609,6 +615,8 @@ def assess_inventory_risk(
         expiry_risk_level=expiry_level,
         at_risk_expiry_units=at_risk_units,
         expiry_risk_reasons=expiry_reasons,
+        expired_units=expired_units_count,
+        sellable_on_hand_units=sellable_units_count,
         assumed_zero_pipeline=calc_result.assumed_zero_pipeline,
     )
 
@@ -670,6 +678,7 @@ class InventoryEngine:
         inventory_position: Optional[InventoryPosition] = None,
         on_order_stock: Optional[float] = None,
         reserved_stock: Optional[float] = None,
+        batches: Optional[List[InventoryBatch]] = None,
         z_score: Optional[float] = None,
         supplier_params: Optional[Any] = None,
         supplier_type: Optional[Any] = None,
@@ -685,6 +694,8 @@ class InventoryEngine:
                                 explicitly provided and validated.
             on_order_stock: Optional explicit incoming purchase order stock quantity.
             reserved_stock: Optional explicit confirmed customer order reservation quantity.
+            batches: Optional active InventoryBatch records. If provided without explicit inventory_position,
+                     sellable stock is derived from non-expired batches (remaining_shelf_life_days > 0).
             z_score: Optional custom service level Z-score. Defaults to config.default_z_score (1.645).
             supplier_params: Optional custom supplier parameters (SupplierSimulationParams or SupplierProfile).
             supplier_type: Optional supplier tier (SupplierType or 'PRIMARY'/'BACKUP'). Defaults to PRIMARY.
@@ -718,8 +729,14 @@ class InventoryEngine:
             has_on_order = on_order_stock is not None
             has_reserved = reserved_stock is not None
 
+            # If batches are provided without an explicit inventory_position, derive sellable stock from batches
+            if batches is not None:
+                eff_on_hand = sum(b.units for b in batches if b.remaining_shelf_life_days > 0)
+            else:
+                eff_on_hand = daily_input.inventory.on_hand_stock
+
             pos = InventoryPosition(
-                on_hand_stock=daily_input.inventory.on_hand_stock,
+                on_hand_stock=eff_on_hand,
                 on_order_stock=on_order_stock if has_on_order else 0.0,
                 reserved_stock=reserved_stock if has_reserved else 0.0,
             )
@@ -1021,6 +1038,7 @@ class InventoryEngine:
             inventory_position=inventory_position,
             on_order_stock=on_order_stock,
             reserved_stock=reserved_stock,
+            batches=batches,
             z_score=z_score,
             supplier_params=supplier_params,
         )

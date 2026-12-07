@@ -230,7 +230,7 @@ def test_cli_approve_flow_and_security(cli_env):
 
 
 def test_cli_cancel(cli_env):
-    """Verifies cancelling a suspended execution via CLI."""
+    """Verifies cancelling a suspended execution via CLI with security key validation."""
     runner = cli_env["runner"]
     ctx = cli_env["ctx"]
     req_id = f"REQ-CLI-CNC-{uuid.uuid4().hex[:8]}"
@@ -243,10 +243,19 @@ def test_cli_cancel(cli_env):
     )
     exec_id = json.loads(run_res.output)["execution_id"]
 
-    # Cancel execution
+    # 1. Cancel with missing/bad key -> Forbidden
+    bad_cancel = runner.invoke(
+        main,
+        ["cancel", "-e", exec_id, "-r", "Cancelled", "--api-key", "wrong-key"],
+        obj=ctx,
+    )
+    assert bad_cancel.exit_code == 1
+    assert "Forbidden" in bad_cancel.output
+
+    # 2. Cancel with valid key -> Success
     cancel_res = runner.invoke(
         main,
-        ["cancel", "-e", exec_id, "-r", "Cancelled due to warehouse maintenance"],
+        ["cancel", "-e", exec_id, "-r", "Cancelled due to warehouse maintenance", "--api-key", "cli-secret-test-key"],
         obj=ctx,
     )
     assert cancel_res.exit_code == 0
@@ -254,7 +263,7 @@ def test_cli_cancel(cli_env):
 
 
 def test_cli_retry(cli_env):
-    """Verifies retry command on completed/failed executions via CLI."""
+    """Verifies retry command on completed/failed executions via CLI with security key validation."""
     runner = cli_env["runner"]
     ctx = cli_env["ctx"]
     req_id = f"REQ-CLI-RTR-{uuid.uuid4().hex[:8]}"
@@ -266,9 +275,54 @@ def test_cli_retry(cli_env):
     )
     exec_id = json.loads(run_res.output)["execution_id"]
 
-    retry_res = runner.invoke(main, ["retry", "-e", exec_id], obj=ctx)
+    # 1. Retry with missing/bad key -> Forbidden
+    bad_retry = runner.invoke(main, ["retry", "-e", exec_id, "--api-key", "wrong-key"], obj=ctx)
+    assert bad_retry.exit_code == 1
+    assert "Forbidden" in bad_retry.output
+
+    # 2. Retry with valid key -> Success
+    retry_res = runner.invoke(main, ["retry", "-e", exec_id, "--api-key", "cli-secret-test-key"], obj=ctx)
     assert retry_res.exit_code == 0
     assert f"Retry triggered for execution '{exec_id}'" in retry_res.output
+
+
+def test_cli_actor_spoofing_prevention(cli_env):
+    """Verifies that CLI prevents operator identity spoofing when environment OPERATOR_ID is set."""
+    runner = cli_env["runner"]
+    ctx = cli_env["ctx"]
+    req_id = f"REQ-CLI-SPOOF-{uuid.uuid4().hex[:8]}"
+
+    # Start suspended execution
+    run_res = runner.invoke(
+        main,
+        ["run", "--mode", "AUTOMATED_TO_APPROVAL", "--request-id", req_id, "--format", "json"],
+        obj=ctx,
+    )
+    data = json.loads(run_res.output)
+    exec_id = data["execution_id"]
+    po_id = data["draft_po_ids"][0]
+
+    # Attempt to spoof actor "admin" while environment is "ops_lead"
+    old_env = os.environ.get("OPERATOR_ID")
+    try:
+        os.environ["OPERATOR_ID"] = "ops_lead"
+        spoof_args = [
+            "approve",
+            "-e", exec_id,
+            "-p", po_id,
+            "-a", "admin",  # Mismatch with env!
+            "-r", "Trying to spoof admin signature",
+            "--api-key", "cli-secret-test-key",
+        ]
+        spoof_res = runner.invoke(main, spoof_args, obj=ctx)
+        assert spoof_res.exit_code == 1
+        assert "Forbidden" in spoof_res.output
+        assert "does not match authenticated environment OPERATOR_ID" in spoof_res.output
+    finally:
+        if old_env is not None:
+            os.environ["OPERATOR_ID"] = old_env
+        else:
+            os.environ.pop("OPERATOR_ID", None)
 
 
 def test_cli_inventory(cli_env):

@@ -100,7 +100,13 @@ class ApplicationContext:
             # 4. Build Agent Registry and register all 7 thin adapters
             self.registry = AgentRegistry()
             self.registry.register(DataLoaderAdapter(config=self.config))
-            self.registry.register(InventoryEngineAdapter(config=self.config))
+            self.registry.register(
+                InventoryEngineAdapter(
+                    config=self.config,
+                    fulfilment_service=self.fulfilment_service,
+                    inventory_repository=self.inventory_repository,
+                )
+            )
             self.registry.register(ProcurementEngineAdapter(config=self.config))
             self.registry.register(ApprovalWorkflowAdapter(config=self.config))
             self.registry.register(FulfilmentServiceAdapter(service=self.fulfilment_service))

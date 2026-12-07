@@ -14,6 +14,7 @@ Provides headless and operational management commands for:
 from datetime import datetime, timezone
 import json
 import os
+import secrets
 import sys
 from typing import Any, List, Optional
 import click
@@ -201,9 +202,15 @@ def approve_command(
     # 1. Security Check: Operator Authorization & Key Validation
     if ctx.config.operator_api_key:
         provided_key = api_key or os.environ.get("OPERATOR_API_KEY")
-        if not provided_key or provided_key != ctx.config.operator_api_key:
+        if not provided_key or not secrets.compare_digest(provided_key, ctx.config.operator_api_key):
             click.secho("Forbidden: Invalid or missing operator security key (--api-key / OPERATOR_API_KEY).", fg="red", err=True)
             sys.exit(1)
+
+    # 1b. Identity Spoofing Protection: Verify against environment OPERATOR_ID if defined
+    env_op = os.environ.get("OPERATOR_ID")
+    if env_op and env_op.strip() and env_op.strip() != actor:
+        click.secho(f"Forbidden: Caller-supplied actor '{actor}' does not match authenticated environment OPERATOR_ID '{env_op}'.", fg="red", err=True)
+        sys.exit(1)
 
     if ctx.config.authorized_operators:
         if actor not in ctx.config.authorized_operators:
@@ -249,12 +256,14 @@ def approve_command(
 @main.command("inventory")
 @click.option("--store", "-s", required=True, help="Dark store identifier (e.g. DS_BLR_HSR_LAYOUT)")
 @click.option("--sku", "-k", default=None, help="Optional SKU identifier (e.g. SKU_MILK_1L)")
+@click.option("--as-of-date", "-d", default=None, help="Evaluation date (YYYY-MM-DD) for shelf life / expiry assessment")
 @click.option("--format", "-f", "output_format", type=click.Choice(["text", "json"]), default="text", help="Output format")
 @click.pass_obj
 def inventory_command(
     app_ctx: ApplicationContext,
     store: str,
     sku: Optional[str],
+    as_of_date: Optional[str],
     output_format: str,
 ) -> None:
     """Query current operational inventory ledger balances and batch expiry."""
@@ -268,26 +277,31 @@ def inventory_command(
         click.secho(f"Invalid SKU '{sku}'. Must be one of: {CANONICAL_SKUS}", fg="red", err=True)
         sys.exit(1)
 
-    store_balances = inv_repo.get_store_balances(store_id=store)
+    store_balances = inv_repo.get_store_balances(store_id=store, as_of_date=as_of_date)
     if sku:
         store_balances = [sb for sb in store_balances if sb.sku_id == sku]
-    batch_balances = inv_repo.get_batch_balances(store_id=store, sku_id=sku)
+    batch_balances = inv_repo.get_batch_balances(store_id=store, sku_id=sku, as_of_date=as_of_date)
 
     if output_format == "json":
         data = {
             "store_id": store,
             "sku_id": sku,
+            "as_of_date": as_of_date,
             "store_balances": [sb.model_dump() for sb in store_balances],
             "batch_balances": [bb.model_dump() for bb in batch_balances],
         }
         click.echo(json.dumps(data, indent=2, default=str))
     else:
         click.secho(f"\nOperational Inventory Balances for Store: {store}", fg="cyan", bold=True)
+        if as_of_date:
+            click.echo(f"  Evaluation As-Of Date: {as_of_date}")
         if not store_balances:
             click.echo("  No stock currently recorded in ledger.")
         else:
             for sb in store_balances:
-                click.echo(f"  SKU: {sb.sku_id:<20} On Hand: {sb.on_hand_stock:>8.1f} units | Total Cost: ₹{sb.total_cost_inr:>10.2f} | Batches: {sb.active_batch_count}")
+                sellable_str = f"Sellable: {sb.sellable_on_hand_stock:>8.1f}" if sb.sellable_on_hand_stock is not None else ""
+                expired_str = f"Expired: {sb.expired_stock:>6.1f}" if sb.expired_stock is not None else ""
+                click.echo(f"  SKU: {sb.sku_id:<20} Total On Hand: {sb.on_hand_stock:>8.1f} | {sellable_str} | {expired_str} | Cost: ₹{sb.total_cost_inr:>10.2f} | Batches: {sb.active_batch_count}")
 
         if batch_balances:
             click.secho("\nActive Batches (FEFO Order):", fg="cyan")
@@ -304,6 +318,7 @@ def inventory_command(
 @click.option("--execution-id", "-e", required=True, help="Execution run identifier")
 @click.option("--task-ids", default=None, help="Optional comma-separated specific task IDs to retry")
 @click.option("--max-retries", default=3, help="Maximum retry attempts (default: 3)")
+@click.option("--api-key", default=None, help="Optional operator security key")
 @click.option("--format", "-f", "output_format", type=click.Choice(["text", "json"]), default="text", help="Output format")
 @click.pass_obj
 def retry_command(
@@ -311,10 +326,17 @@ def retry_command(
     execution_id: str,
     task_ids: Optional[str],
     max_retries: int,
+    api_key: Optional[str],
     output_format: str,
 ) -> None:
     """Retry eligible failed tasks in an execution DAG."""
     ctx = _get_context(app_ctx)
+    if ctx.config.operator_api_key:
+        provided_key = api_key or os.environ.get("OPERATOR_API_KEY")
+        if not provided_key or not secrets.compare_digest(provided_key, ctx.config.operator_api_key):
+            click.secho("Forbidden: Invalid or missing operator security key (--api-key / OPERATOR_API_KEY).", fg="red", err=True)
+            sys.exit(1)
+
     coordinator = ctx.get_coordinator()
 
     t_ids = [t.strip() for t in task_ids.split(",") if t.strip()] if task_ids else None
@@ -339,16 +361,24 @@ def retry_command(
 @main.command("cancel")
 @click.option("--execution-id", "-e", required=True, help="Execution run identifier")
 @click.option("--reason", "-r", default="Cancelled via CLI", help="Cancellation rationale")
+@click.option("--api-key", default=None, help="Optional operator security key")
 @click.option("--format", "-f", "output_format", type=click.Choice(["text", "json"]), default="text", help="Output format")
 @click.pass_obj
 def cancel_command(
     app_ctx: ApplicationContext,
     execution_id: str,
     reason: str,
+    api_key: Optional[str],
     output_format: str,
 ) -> None:
     """Cancel an active or suspended execution run."""
     ctx = _get_context(app_ctx)
+    if ctx.config.operator_api_key:
+        provided_key = api_key or os.environ.get("OPERATOR_API_KEY")
+        if not provided_key or not secrets.compare_digest(provided_key, ctx.config.operator_api_key):
+            click.secho("Forbidden: Invalid or missing operator security key (--api-key / OPERATOR_API_KEY).", fg="red", err=True)
+            sys.exit(1)
+
     coordinator = ctx.get_coordinator()
 
     try:

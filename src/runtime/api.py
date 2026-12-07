@@ -9,6 +9,7 @@ inventory ledger inspection, and health/readiness probes.
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 import logging
+import secrets
 from typing import Any, Dict, List, Optional
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -90,8 +91,31 @@ class CancelExecutionPayload(BaseModel):
 
 
 # -----------------------------------------------------------------------------
-# Security & Authorization Helper
+# Security & Authorization Helpers
 # -----------------------------------------------------------------------------
+
+def _verify_api_key(
+    config: RuntimeConfig,
+    x_api_key: Optional[str] = None,
+    authorization: Optional[str] = None,
+) -> None:
+    """
+    Verifies operator API key authentication when operator_api_key is configured.
+    Uses constant-time comparison (secrets.compare_digest) to prevent timing attacks.
+    """
+    if config.operator_api_key:
+        token = None
+        if x_api_key:
+            token = x_api_key.strip()
+        elif authorization and authorization.lower().startswith("bearer "):
+            token = authorization[7:].strip()
+
+        if not token or not secrets.compare_digest(token, config.operator_api_key):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Forbidden: Invalid or missing operator security key (X-API-Key / Authorization header).",
+            )
+
 
 def _verify_operator_security(
     actor_id: str,
@@ -102,23 +126,12 @@ def _verify_operator_security(
 ) -> None:
     """
     Enforces the configurable operator authentication and authorization boundary:
-    1. If OPERATOR_API_KEY is configured, mandates a valid API key or Bearer token.
+    1. Validates API key or Bearer token using constant-time comparison.
     2. If X-Operator-Id header is provided, mandates that the caller-supplied actor
        in payload matches the authenticated operator identity (cannot be replaced).
     3. Validates that the actor_id is present in authorized_operators.
     """
-    if config.operator_api_key:
-        token = None
-        if x_api_key:
-            token = x_api_key.strip()
-        elif authorization and authorization.lower().startswith("bearer "):
-            token = authorization[7:].strip()
-
-        if not token or token != config.operator_api_key:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Forbidden: Invalid or missing operator security key (X-API-Key / Authorization header).",
-            )
+    _verify_api_key(config=config, x_api_key=x_api_key, authorization=authorization)
 
     if x_operator_id and x_operator_id.strip():
         auth_op = x_operator_id.strip()
@@ -217,10 +230,13 @@ def create_app(context: Optional[ApplicationContext] = None) -> FastAPI:
     async def start_execution(
         payload: StartExecutionPayload,
         ctx: ApplicationContext = Depends(get_ctx),
+        x_api_key: Optional[str] = Header(None, alias="X-API-Key"),
+        authorization: Optional[str] = Header(None, alias="Authorization"),
     ) -> CoordinatorResult:
         """
         Initiates a coordinator execution run or idempotently replays an existing run.
         """
+        _verify_api_key(config=ctx.config, x_api_key=x_api_key, authorization=authorization)
         coordinator = ctx.get_coordinator()
         try:
             result = coordinator.start_execution(
@@ -353,8 +369,11 @@ def create_app(context: Optional[ApplicationContext] = None) -> FastAPI:
         execution_id: str,
         payload: RetryTasksPayload,
         ctx: ApplicationContext = Depends(get_ctx),
+        x_api_key: Optional[str] = Header(None, alias="X-API-Key"),
+        authorization: Optional[str] = Header(None, alias="Authorization"),
     ) -> CoordinatorResult:
         """Retries eligible tasks in FAILED status within retry limits and resumes the DAG."""
+        _verify_api_key(config=ctx.config, x_api_key=x_api_key, authorization=authorization)
         coordinator = ctx.get_coordinator()
         existing = coordinator.get_execution(execution_id)
         if existing is None:
@@ -382,8 +401,11 @@ def create_app(context: Optional[ApplicationContext] = None) -> FastAPI:
         execution_id: str,
         payload: CancelExecutionPayload,
         ctx: ApplicationContext = Depends(get_ctx),
+        x_api_key: Optional[str] = Header(None, alias="X-API-Key"),
+        authorization: Optional[str] = Header(None, alias="Authorization"),
     ) -> CoordinatorResult:
         """Cancels an active or suspended execution and marks non-terminal tasks as CANCELLED."""
+        _verify_api_key(config=ctx.config, x_api_key=x_api_key, authorization=authorization)
         coordinator = ctx.get_coordinator()
         existing = coordinator.get_execution(execution_id)
         if existing is None:
@@ -413,9 +435,13 @@ def create_app(context: Optional[ApplicationContext] = None) -> FastAPI:
     async def get_inventory_balances(
         store_id: str = Query(..., description="Dark store identifier (e.g. DS_BLR_HSR_LAYOUT)"),
         sku_id: Optional[str] = Query(None, description="Optional SKU identifier (e.g. SKU_MILK_1L)"),
+        as_of_date: Optional[str] = Query(None, description="Optional evaluation date (YYYY-MM-DD) for shelf life / expiry assessment"),
         ctx: ApplicationContext = Depends(get_ctx),
+        x_api_key: Optional[str] = Header(None, alias="X-API-Key"),
+        authorization: Optional[str] = Header(None, alias="Authorization"),
     ) -> Dict[str, Any]:
         """Queries authoritative store-level balances and FEFO batch perishability tracking."""
+        _verify_api_key(config=ctx.config, x_api_key=x_api_key, authorization=authorization)
         if store_id not in CANONICAL_STORES:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
@@ -428,14 +454,15 @@ def create_app(context: Optional[ApplicationContext] = None) -> FastAPI:
             )
 
         inv_repo = ctx.get_inventory_repository()
-        store_balances = inv_repo.get_store_balances(store_id=store_id)
+        store_balances = inv_repo.get_store_balances(store_id=store_id, as_of_date=as_of_date)
         if sku_id:
             store_balances = [sb for sb in store_balances if sb.sku_id == sku_id]
-        batch_balances = inv_repo.get_batch_balances(store_id=store_id, sku_id=sku_id)
+        batch_balances = inv_repo.get_batch_balances(store_id=store_id, sku_id=sku_id, as_of_date=as_of_date)
 
         return {
             "store_id": store_id,
             "sku_id": sku_id,
+            "as_of_date": as_of_date,
             "store_balances": [sb.model_dump() for sb in store_balances],
             "batch_balances": [bb.model_dump() for bb in batch_balances],
         }

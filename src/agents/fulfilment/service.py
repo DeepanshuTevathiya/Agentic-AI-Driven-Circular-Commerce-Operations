@@ -2219,16 +2219,38 @@ class FulfilmentService:
         self,
         store_id: Optional[str] = None,
         sku_id: Optional[str] = None,
+        as_of_date: Optional[str] = None,
     ) -> float:
         """Derives confirmed outstanding inbound pipeline units directly from persisted aggregates."""
-        return self.repository.get_confirmed_pipeline_quantity(store_id=store_id, sku_id=sku_id)
+        return self.repository.get_confirmed_pipeline_quantity(
+            store_id=store_id,
+            sku_id=sku_id,
+            as_of_date=as_of_date,
+        )
+
+    def get_confirmed_pipeline_quantity(
+        self,
+        store_id: Optional[str] = None,
+        sku_id: Optional[str] = None,
+        as_of_date: Optional[str] = None,
+    ) -> float:
+        """Alias for get_pipeline_quantity matching repository naming."""
+        return self.get_pipeline_quantity(
+            store_id=store_id,
+            sku_id=sku_id,
+            as_of_date=as_of_date,
+        )
 
     def get_sku_pipeline_quantities(
         self,
         store_id: Optional[str] = None,
+        as_of_date: Optional[str] = None,
     ) -> Dict[str, float]:
         """Returns SKU -> pipeline quantity mapping."""
-        return self.repository.get_sku_pipeline_quantities(store_id=store_id)
+        return self.repository.get_sku_pipeline_quantities(
+            store_id=store_id,
+            as_of_date=as_of_date,
+        )
 
     def get_pipeline_breakdown(
         self,

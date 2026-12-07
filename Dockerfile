@@ -53,8 +53,8 @@ RUN pip install --no-cache-dir -e .
 # Final ownership adjustment
 RUN chown -R appuser:appuser /app
 
-# Persistent database storage mount point
-VOLUME ["/app/data"]
+# Persistent database storage mount points
+VOLUME ["/app/data/coordinator", "/app/data/fulfilment"]
 
 # Expose HTTP API port
 EXPOSE 8000

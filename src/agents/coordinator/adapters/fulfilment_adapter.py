@@ -17,6 +17,36 @@ from ...fulfilment.schemas import GoodsReceiptNote
 from ...procurement.schemas import PurchaseOrder
 
 
+ACTIVE_OR_COMPLETED_STATUSES = (
+    "ACKNOWLEDGED",
+    "PARTIALLY_ACKNOWLEDGED",
+    "IN_TRANSIT",
+    "PARTIALLY_RECEIVED",
+    "RECEIVED",
+    "CLOSED_SHORT",
+)
+
+
+def _matches_po_commercially(fo: Any, po: Any) -> bool:
+    """Verifies that an existing FulfilmentOrder commercially matches a PurchaseOrder."""
+    if not fo or not po:
+        return False
+    if fo.po_id != po.po_id or fo.store_id != po.store_id or fo.supplier_id != po.supplier_id:
+        return False
+    if len(fo.lines) != len(po.items):
+        return False
+    fo_lines = {l.sku_id: l for l in fo.lines}
+    for it in po.items:
+        if it.sku_id not in fo_lines:
+            return False
+        l = fo_lines[it.sku_id]
+        if abs(l.ordered_quantity - it.final_order_qty) > 1e-4:
+            return False
+        if abs(l.unit_cost - it.unit_procurement_cost) > 1e-4:
+            return False
+    return True
+
+
 class FulfilmentServiceAdapter:
     """
     Adapter wrapping FulfilmentService for Coordinator stages:
@@ -90,8 +120,21 @@ class FulfilmentServiceAdapter:
                 actor_id = payload.get("actor_id", "FULFILMENT_COORDINATOR")
                 override_scenario = payload.get("override_scenario")
 
-                # Step A: Create order if not existing
+                # Step A: Resolve FO or create order
                 existing_fo = self.service.repository.get(fo_id)
+                if existing_fo and not _matches_po_commercially(existing_fo, po):
+                    clean_exec = task.execution_id.replace("-", "")[:8]
+                    base_foid = fo_id
+                    cand_idx = 1
+                    while True:
+                        cand_fo_id = f"{base_foid}-{clean_exec}" if cand_idx == 1 else f"{base_foid}-{clean_exec}-{cand_idx}"
+                        cand_fo = self.service.repository.get(cand_fo_id)
+                        if not cand_fo or _matches_po_commercially(cand_fo, po):
+                            fo_id = cand_fo_id
+                            existing_fo = cand_fo
+                            break
+                        cand_idx += 1
+
                 if not existing_fo:
                     fo = self.service.create_order(
                         po=po,
@@ -103,12 +146,14 @@ class FulfilmentServiceAdapter:
                     fo = existing_fo
 
                 # Boundary 4 domain pre-check: if order was already acknowledged at supplier or beyond
-                if fo.status.value in ("ACKNOWLEDGED", "DISPATCHED", "IN_TRANSIT", "PARTIALLY_DELIVERED", "DELIVERED", "CLOSED"):
+                if fo.status.value in ACTIVE_OR_COMPLETED_STATUSES:
                     raw_asn = payload.get("asn") or payload.get("advance_shipment_notice")
                     updated_fo = fo
                     if raw_asn:
                         from ...fulfilment.schemas import AdvanceShipmentNotice
                         asn = AdvanceShipmentNotice.model_validate(raw_asn) if isinstance(raw_asn, dict) else raw_asn
+                        if asn.fo_id != updated_fo.fo_id:
+                            asn = asn.model_copy(update={"fo_id": updated_fo.fo_id})
                         if asn.shipment_id not in updated_fo.shipment_ids:
                             updated_fo = self.service.dispatch_shipment(
                                 fo_id=updated_fo.fo_id,
@@ -148,6 +193,8 @@ class FulfilmentServiceAdapter:
                 if raw_asn:
                     from ...fulfilment.schemas import AdvanceShipmentNotice
                     asn = AdvanceShipmentNotice.model_validate(raw_asn) if isinstance(raw_asn, dict) else raw_asn
+                    if asn.fo_id != updated_fo.fo_id:
+                        asn = asn.model_copy(update={"fo_id": updated_fo.fo_id})
                     updated_fo = self.service.dispatch_shipment(
                         fo_id=updated_fo.fo_id,
                         asn=asn,
@@ -168,7 +215,12 @@ class FulfilmentServiceAdapter:
             elif task.stage == CoordinatorStage.DOCK_RECEIVING:
                 fo_id = payload["fo_id"]
                 raw_grn = payload["grn"]
+                if isinstance(raw_grn, dict):
+                    raw_grn = dict(raw_grn)
+                    raw_grn["fo_id"] = fo_id
                 grn = GoodsReceiptNote.model_validate(raw_grn) if isinstance(raw_grn, dict) else raw_grn
+                if grn.fo_id != fo_id:
+                    grn = grn.model_copy(update={"fo_id": fo_id})
                 actor_id = payload.get("actor_id", "STORE_RECEIVER")
                 auto_post = payload.get("auto_post_inventory", False)
 

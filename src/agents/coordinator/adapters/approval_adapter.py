@@ -61,19 +61,20 @@ class ApprovalWorkflowAdapter:
     def execute_task(self, task: TaskContext) -> Dict[str, Any]:
         """
         Executes approval review.
-        - If human approval credentials are provided: approves the PO.
-        - If rejection credentials are provided: rejects the PO.
+        - If human approval credentials are provided: approves the PO(s).
+        - If rejection credentials are provided: rejects the PO(s).
         - If no decision credentials provided: evaluates escalation policies and suspends.
+        Supports both single PurchaseOrder payloads and multi-PO batches per store.
         """
         payload = task.input_payload
 
-        # Single PO or primary PO handling
-        raw_po = payload.get("purchase_order")
-        if raw_po is None and "purchase_orders" in payload and payload["purchase_orders"]:
-            raw_po = payload["purchase_orders"][0]
+        # Gather all purchase orders
+        raw_pos = payload.get("purchase_orders")
+        if not raw_pos:
+            single = payload.get("purchase_order")
+            raw_pos = [single] if single else []
 
-        po = PurchaseOrder.model_validate(raw_po) if isinstance(raw_po, dict) else raw_po
-
+        decisions_by_po = payload.get("human_decisions_by_po", {})
         approved_by = payload.get("approved_by")
         approval_timestamp = payload.get("approval_timestamp")
         approval_reason = payload.get("approval_reason")
@@ -83,6 +84,97 @@ class ApprovalWorkflowAdapter:
         rejection_reason = payload.get("rejection_reason")
 
         try:
+            # Multi-PO processing if multiple POs or explicit decision dictionary provided
+            if len(raw_pos) > 1 or decisions_by_po:
+                approved_pos: List[PurchaseOrder] = []
+                rejected_pos: List[PurchaseOrder] = []
+                pending_pos: List[PurchaseOrder] = []
+
+                for raw_p in raw_pos:
+                    p = PurchaseOrder.model_validate(raw_p) if isinstance(raw_p, dict) else raw_p
+                    dec = decisions_by_po.get(p.po_id)
+                    if dec:
+                        if dec.get("action") == "APPROVED":
+                            app_p = approve_purchase_order(
+                                po=p,
+                                approved_by=dec.get("approved_by"),
+                                approval_timestamp=dec.get("approval_timestamp"),
+                                approval_reason=dec.get("approval_reason"),
+                            )
+                            approved_pos.append(app_p)
+                        elif dec.get("action") == "REJECTED":
+                            rej_p = reject_purchase_order(
+                                po=p,
+                                rejected_by=dec.get("rejected_by"),
+                                rejection_timestamp=dec.get("rejection_timestamp"),
+                                rejection_reason=dec.get("rejection_reason"),
+                            )
+                            rejected_pos.append(rej_p)
+                        else:
+                            pending_pos.append(p)
+                    elif approved_by and approval_timestamp:
+                        app_p = approve_purchase_order(
+                            po=p,
+                            approved_by=approved_by,
+                            approval_timestamp=approval_timestamp,
+                            approval_reason=approval_reason,
+                        )
+                        approved_pos.append(app_p)
+                    elif rejected_by and rejection_timestamp and rejection_reason:
+                        rej_p = reject_purchase_order(
+                            po=p,
+                            rejected_by=rejected_by,
+                            rejection_timestamp=rejection_timestamp,
+                            rejection_reason=rejection_reason,
+                        )
+                        rejected_pos.append(rej_p)
+                    else:
+                        pending_pos.append(p)
+
+                if approved_pos:
+                    return {
+                        "action": "APPROVED",
+                        "status": "APPROVED",
+                        "po_id": approved_pos[0].po_id,
+                        "approved_by": approved_pos[0].approved_by,
+                        "approval_timestamp": approved_pos[0].approval_timestamp,
+                        "purchase_order": approved_pos[0].model_dump(),
+                        "approved_pos": [p.model_dump() for p in approved_pos],
+                        "approved_po_ids": [p.po_id for p in approved_pos],
+                        "rejected_pos": [p.model_dump() for p in rejected_pos],
+                        "rejected_po_ids": [p.po_id for p in rejected_pos],
+                    }
+                elif rejected_pos and not pending_pos:
+                    return {
+                        "action": "REJECTED",
+                        "status": "REJECTED",
+                        "po_id": rejected_pos[0].po_id,
+                        "rejected_by": rejected_pos[0].rejected_by,
+                        "rejection_timestamp": rejected_pos[0].rejection_timestamp,
+                        "rejection_reason": rejected_pos[0].rejection_reason,
+                        "purchase_order": rejected_pos[0].model_dump(),
+                        "rejected_pos": [p.model_dump() for p in rejected_pos],
+                        "rejected_po_ids": [p.po_id for p in rejected_pos],
+                    }
+                else:
+                    first_po = pending_pos[0] if pending_pos else (raw_pos[0] if isinstance(raw_pos[0], PurchaseOrder) else PurchaseOrder.model_validate(raw_pos[0]))
+                    requires_esc, esc_reasons = evaluate_escalation_policies(first_po, self.config)
+                    return {
+                        "action": "SUSPENDED",
+                        "status": "SUSPENDED",
+                        "action_required": "HUMAN_APPROVAL_REQUIRED",
+                        "po_id": first_po.po_id,
+                        "current_status": first_po.status.value,
+                        "requires_escalation": requires_esc,
+                        "escalation_reasons": esc_reasons,
+                        "total_order_cost": sum(p.total_order_cost for p in pending_pos) if pending_pos else first_po.total_order_cost,
+                        "total_order_qty": sum(p.total_order_qty for p in pending_pos) if pending_pos else first_po.total_order_qty,
+                        "purchase_order": first_po.model_dump(),
+                    }
+
+            # Single PO fallback
+            po = PurchaseOrder.model_validate(raw_pos[0]) if isinstance(raw_pos[0], dict) else raw_pos[0]
+
             # 1. Approval Decision Path
             if approved_by and approval_timestamp:
                 approved_po = approve_purchase_order(
@@ -98,6 +190,8 @@ class ApprovalWorkflowAdapter:
                     "approved_by": approved_po.approved_by,
                     "approval_timestamp": approved_po.approval_timestamp,
                     "purchase_order": approved_po.model_dump(),
+                    "approved_pos": [approved_po.model_dump()],
+                    "approved_po_ids": [approved_po.po_id],
                 }
 
             # 2. Rejection Decision Path
@@ -116,6 +210,8 @@ class ApprovalWorkflowAdapter:
                     "rejection_timestamp": rejected_po.rejection_timestamp,
                     "rejection_reason": rejected_po.rejection_reason,
                     "purchase_order": rejected_po.model_dump(),
+                    "rejected_pos": [rejected_po.model_dump()],
+                    "rejected_po_ids": [rejected_po.po_id],
                 }
 
             # 3. Automated Check / Suspension Path (Mandatory Human Signoff Required)
